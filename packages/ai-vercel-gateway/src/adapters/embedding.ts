@@ -33,6 +33,13 @@ export interface VercelGatewayEmbeddingConfig extends VercelGatewayClientConfig 
 }
 
 /**
+ * The Gateway embeddings endpoint takes at most 2048 inputs per request (the
+ * same cap `@ai-sdk/gateway` declares as `maxEmbeddingsPerCall`), so larger
+ * arrays are sent as several sequential requests.
+ */
+const VERCEL_GATEWAY_MAX_BATCH_SIZE = 2048
+
+/**
  * Vercel AI Gateway embedding adapter.
  *
  * Talks to `POST /v1/embeddings` on the public OpenAI-compatible Gateway API.
@@ -67,40 +74,56 @@ export class VercelGatewayEmbeddingAdapter<
     )
 
     try {
-      const request: OpenAI_SDK.EmbeddingCreateParams = {
+      const baseRequest = {
         ...mapped,
         model,
-        input: texts,
         encoding_format: 'float',
-      }
-      if (options.dimensions !== undefined) {
-        request.dimensions = options.dimensions
-      }
+      } as const
+      const dimensions =
+        options.dimensions !== undefined
+          ? { dimensions: options.dimensions }
+          : {}
+      const batchSize = VERCEL_GATEWAY_MAX_BATCH_SIZE
 
       logger.request(
         `activity=embed provider=${this.name} model=${model} inputs=${texts.length}`,
         { provider: this.name, model },
       )
 
-      const response = options.abortSignal
-        ? await this.client.embeddings.create(request, {
-            signal: options.abortSignal,
-          })
-        : await this.client.embeddings.create(request)
+      const embeddings: EmbeddingResult['embeddings'] = []
+      let promptTokens = 0
+      let totalTokens = 0
+
+      for (let start = 0; start < texts.length; start += batchSize) {
+        const request: OpenAI_SDK.EmbeddingCreateParams = {
+          ...baseRequest,
+          ...dimensions,
+          input: texts.slice(start, start + batchSize),
+        }
+
+        const response = options.abortSignal
+          ? await this.client.embeddings.create(request, {
+              signal: options.abortSignal,
+            })
+          : await this.client.embeddings.create(request)
+
+        for (const item of response.data) {
+          embeddings.push({ vector: item.embedding, index: start + item.index })
+        }
+        promptTokens += response.usage.prompt_tokens
+        totalTokens += response.usage.total_tokens
+      }
 
       const usage: TokenUsage = {
-        promptTokens: response.usage.prompt_tokens,
+        promptTokens,
         completionTokens: 0,
-        totalTokens: response.usage.total_tokens,
+        totalTokens,
       }
 
       return {
         id: generateId(this.name),
         model,
-        embeddings: response.data.map((item) => ({
-          vector: item.embedding,
-          index: item.index,
-        })),
+        embeddings,
         usage,
       }
     } catch (error: unknown) {

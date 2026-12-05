@@ -28,6 +28,15 @@ export interface LovableEmbeddingConfig extends LovableClientConfig {
   defaultModelOptions?: LovableEmbeddingProviderOptions
 }
 
+/**
+ * Inputs per request for each upstream provider: Gemini's batch endpoint takes
+ * at most 100 inputs and OpenAI's embeddings endpoint at most 2048, so larger
+ * arrays are sent as several sequential requests.
+ */
+function lovableMaxBatchSize(model: string): number {
+  return model.startsWith('google/') ? 100 : 2048
+}
+
 export class LovableEmbeddingAdapter<
   TModel extends LovableEmbeddingModel,
 > extends BaseEmbeddingAdapter<
@@ -55,40 +64,56 @@ export class LovableEmbeddingAdapter<
     const texts = requireTextOnlyEmbeddingInput(options.input, this.name, model)
 
     try {
-      const request: OpenAI_SDK.EmbeddingCreateParams = {
+      const baseRequest = {
         ...modelOptions,
         model,
-        input: texts,
         encoding_format: 'float',
-      }
-      if (options.dimensions !== undefined) {
-        request.dimensions = options.dimensions
-      }
+      } as const
+      const dimensions =
+        options.dimensions !== undefined
+          ? { dimensions: options.dimensions }
+          : {}
+      const batchSize = lovableMaxBatchSize(model)
 
       logger.request(
         `activity=embed provider=${this.name} model=${model} inputs=${texts.length}`,
         { provider: this.name, model },
       )
 
-      const response = options.abortSignal
-        ? await this.client.embeddings.create(request, {
-            signal: options.abortSignal,
-          })
-        : await this.client.embeddings.create(request)
+      const embeddings: EmbeddingResult['embeddings'] = []
+      let promptTokens = 0
+      let totalTokens = 0
+
+      for (let start = 0; start < texts.length; start += batchSize) {
+        const request: OpenAI_SDK.EmbeddingCreateParams = {
+          ...baseRequest,
+          ...dimensions,
+          input: texts.slice(start, start + batchSize),
+        }
+
+        const response = options.abortSignal
+          ? await this.client.embeddings.create(request, {
+              signal: options.abortSignal,
+            })
+          : await this.client.embeddings.create(request)
+
+        for (const item of response.data) {
+          embeddings.push({ vector: item.embedding, index: start + item.index })
+        }
+        promptTokens += response.usage.prompt_tokens
+        totalTokens += response.usage.total_tokens
+      }
 
       const usage: TokenUsage = {
-        promptTokens: response.usage.prompt_tokens,
+        promptTokens,
         completionTokens: 0,
-        totalTokens: response.usage.total_tokens,
+        totalTokens,
       }
 
       return {
         id: generateId(this.name),
         model,
-        embeddings: response.data.map((item) => ({
-          vector: item.embedding,
-          index: item.index,
-        })),
+        embeddings,
         usage,
       }
     } catch (error: unknown) {

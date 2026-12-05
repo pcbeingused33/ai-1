@@ -50,3 +50,35 @@ it('rejects image input', async () => {
     }),
   ).rejects.toThrow()
 })
+
+it('splits more than 2048 inputs into sequential requests', async () => {
+  const adapter = createVercelGatewayEmbedding(
+    'openai/text-embedding-3-small',
+    'k',
+  )
+  const create = vi.fn(async (request: { input: Array<string> }) => ({
+    data: request.input.map((_, index) => ({ embedding: [index], index })),
+    usage: { prompt_tokens: 2, total_tokens: 3 },
+  }))
+  ;(adapter as any).client = {
+    embeddings: { create },
+  }
+
+  const texts = Array.from({ length: 2049 }, (_, i) => `text ${i}`)
+  const result = await adapter.createEmbeddings({
+    model: 'openai/text-embedding-3-small',
+    input: texts,
+    logger: testLogger,
+  })
+
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[0]![0].input).toHaveLength(2048)
+  expect(create.mock.calls[1]![0].input).toEqual(['text 2048'])
+  expect(result.embeddings).toHaveLength(2049)
+  expect(result.embeddings[2048]).toEqual({ vector: [0], index: 2048 })
+  expect(result.usage).toEqual({
+    promptTokens: 4,
+    completionTokens: 0,
+    totalTokens: 6,
+  })
+})

@@ -74,6 +74,37 @@ describe('Lovable embedding adapter', () => {
     ])
   })
 
+  it.each([
+    ['google/gemini-embedding-001', 100],
+    ['openai/text-embedding-3-small', 2048],
+  ] as const)(
+    'splits %s input into requests of at most %i texts',
+    async (model, limit) => {
+      const adapter = new TestLovableEmbeddingAdapter({ apiKey: 'test' }, model)
+      const spy = adapter.spyOnEmbeddingsCreate()
+      spy.mockImplementation((async (request: { input: Array<string> }) =>
+        mockResponse(request.input.map((_, i) => [i]))) as any)
+
+      const texts = Array.from({ length: limit + 1 }, (_, i) => `text ${i}`)
+      const result = await adapter.createEmbeddings({
+        model,
+        input: texts,
+        logger: testLogger,
+      })
+
+      expect(spy).toHaveBeenCalledTimes(2)
+      expect((spy.mock.calls[0]![0] as any).input).toHaveLength(limit)
+      expect((spy.mock.calls[1]![0] as any).input).toEqual([`text ${limit}`])
+      expect(result.embeddings).toHaveLength(limit + 1)
+      expect(result.embeddings[limit]).toEqual({ vector: [0], index: limit })
+      expect(result.usage).toEqual({
+        promptTokens: 14,
+        completionTokens: 0,
+        totalTokens: 14,
+      })
+    },
+  )
+
   it('rejects image input', async () => {
     const adapter = createLovableEmbedding('openai/text-embedding-3-small', 'k')
     await expect(
